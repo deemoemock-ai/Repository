@@ -20,15 +20,43 @@ end
 local GameTitle = getGameTitle()
 
 local PickModeEnabled = true
+local IgnoreCharacters = true
 local SelectedTarget = nil
 local HoveredTarget = nil
 local HideKey = Enum.KeyCode.RightShift
 local WaitingForKey = false
 
-local OldGui = CoreGui:FindFirstChild("ThaiModelCopierUI") or (LocalPlayer:FindFirstChildOfClass("PlayerGui") and LocalPlayer:FindFirstChildOfClass("PlayerGui"):FindFirstChild("ThaiModelCopierUI"))
-if OldGui then
-	OldGui:Destroy()
+local function safeParentGui(gui)
+	local ok = pcall(function()
+		if gethui then
+			gui.Parent = gethui()
+			return
+		end
+		gui.Parent = CoreGui
+	end)
+	if not ok or not gui.Parent then
+		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	end
 end
+
+local function clearOldGui()
+	for _, container in ipairs({CoreGui, LocalPlayer:FindFirstChildOfClass("PlayerGui")}) do
+		if container then
+			local old = container:FindFirstChild("ThaiModelCopierUI")
+			if old then
+				pcall(function() old:Destroy() end)
+			end
+		end
+	end
+	pcall(function()
+		if gethui then
+			local oldH = gethui():FindFirstChild("ThaiModelCopierUI")
+			if oldH then oldH:Destroy() end
+		end
+	end)
+end
+
+clearOldGui()
 
 local HoverBox = Instance.new("SelectionBox")
 HoverBox.Name = "HoverModelBox"
@@ -36,7 +64,7 @@ HoverBox.Color3 = Color3.fromRGB(90, 200, 255)
 HoverBox.LineThickness = 0.04
 HoverBox.SurfaceTransparency = 0.85
 HoverBox.SurfaceColor3 = Color3.fromRGB(90, 200, 255)
-HoverBox.Parent = CoreGui
+pcall(function() HoverBox.Parent = CoreGui end)
 
 local SelectBox = Instance.new("SelectionBox")
 SelectBox.Name = "SelectedModelBox"
@@ -44,22 +72,21 @@ SelectBox.Color3 = Color3.fromRGB(110, 255, 140)
 SelectBox.LineThickness = 0.07
 SelectBox.SurfaceTransparency = 0.75
 SelectBox.SurfaceColor3 = Color3.fromRGB(110, 255, 140)
-SelectBox.Parent = CoreGui
+pcall(function() SelectBox.Parent = CoreGui end)
 
-local function getGuiParent()
-	local ok, res = pcall(function()
-		return gethui and gethui()
-	end)
-	if ok and res then
-		return res
+local function isCharacterModel(inst)
+	if not inst or not inst:IsA("Model") then
+		return false
 	end
-	local cgOk = pcall(function()
-		return CoreGui:GetChildren()
-	end)
-	if cgOk then
-		return CoreGui
+	if inst:FindFirstChildOfClass("Humanoid") then
+		return true
 	end
-	return LocalPlayer:WaitForChild("PlayerGui")
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character == inst then
+			return true
+		end
+	end
+	return false
 end
 
 local function resolveWholeModel(hitInstance)
@@ -67,12 +94,24 @@ local function resolveWholeModel(hitInstance)
 		return nil
 	end
 
+	if IgnoreCharacters then
+		local check = hitInstance
+		while check and check ~= workspace do
+			if check:IsA("Model") and isCharacterModel(check) then
+				return nil
+			end
+			check = check.Parent
+		end
+	end
+
 	local current = hitInstance
 	local topModel = nil
 
 	while current and current ~= workspace do
 		if current:IsA("Model") then
-			topModel = current
+			if not (IgnoreCharacters and isCharacterModel(current)) then
+				topModel = current
+			end
 		end
 		current = current.Parent
 	end
@@ -90,13 +129,7 @@ end
 
 local function inspectModelDetails(target)
 	if not target then
-		return {
-			parts = 0,
-			meshes = 0,
-			textures = 0,
-			joints = 0,
-			scripts = 0
-		}
+		return { parts = 0, meshes = 0, textures = 0, joints = 0, scripts = 0 }
 	end
 
 	local parts, meshes, textures, joints, scripts = 0, 0, 0, 0, 0
@@ -120,34 +153,55 @@ local function inspectModelDetails(target)
 		end
 	end
 
-	return {
-		parts = parts,
-		meshes = meshes,
-		textures = textures,
-		joints = joints,
-		scripts = scripts
-	}
+	return { parts = parts, meshes = meshes, textures = textures, joints = joints, scripts = scripts }
 end
 
 local function forceArchivableTree(rootObj)
 	if not rootObj then
 		return
 	end
-	pcall(function()
-		rootObj.Archivable = true
-	end)
+	pcall(function() rootObj.Archivable = true end)
 	for _, d in ipairs(rootObj:GetDescendants()) do
-		pcall(function()
-			d.Archivable = true
-		end)
+		pcall(function() d.Archivable = true end)
 	end
+end
+
+local function buildStudioGeneratorCode(target)
+	local lines = {
+		"local root = Instance.new('Model')",
+		string.format("root.Name = %q", tostring(target.Name)),
+		"root.Parent = workspace",
+		""
+	}
+
+	local count = 0
+	for _, p in ipairs(target:GetDescendants()) do
+		if p:IsA("BasePart") and count < 150 then
+			count += 1
+			local cf = p.CFrame
+			local sz = p.Size
+			local col = p.Color
+			local className = p:IsA("WedgePart") and "WedgePart" or "Part"
+			table.insert(lines, string.format("local p%d = Instance.new(%q)", count, className))
+			table.insert(lines, string.format("p%d.Name = %q", count, p.Name))
+			table.insert(lines, string.format("p%d.Size = Vector3.new(%.3f, %.3f, %.3f)", count, sz.X, sz.Y, sz.Z))
+			table.insert(lines, string.format("p%d.CFrame = CFrame.new(%.3f, %.3f, %.3f)", count, cf.X, cf.Y, cf.Z))
+			table.insert(lines, string.format("p%d.Color = Color3.fromRGB(%d, %d, %d)", count, math.floor(col.R * 255), math.floor(col.G * 255), math.floor(col.B * 255)))
+			table.insert(lines, string.format("p%d.Material = Enum.Material.%s", count, p.Material.Name))
+			table.insert(lines, string.format("p%d.Transparency = %.2f", count, p.Transparency))
+			table.insert(lines, string.format("p%d.Anchored = true", count))
+			table.insert(lines, string.format("p%d.Parent = root", count))
+		end
+	end
+
+	return table.concat(lines, "\n")
 end
 
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "ThaiModelCopierUI"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-ScreenGui.Parent = getGuiParent()
+safeParentGui(ScreenGui)
 
 local FloatingBtn = Instance.new("TextButton")
 FloatingBtn.Size = UDim2.new(0, 125, 0, 34)
@@ -163,8 +217,8 @@ FloatingBtn.Parent = ScreenGui
 Instance.new("UICorner", FloatingBtn).CornerRadius = UDim.new(0, 8)
 
 local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 340, 0, 345)
-MainFrame.Position = UDim2.new(0.5, -170, 0.5, -172)
+MainFrame.Size = UDim2.new(0, 346, 0, 428)
+MainFrame.Position = UDim2.new(0.5, -173, 0.5, -214)
 MainFrame.BackgroundColor3 = Color3.fromRGB(16, 16, 22)
 MainFrame.BorderColor3 = Color3.fromRGB(255, 255, 255)
 MainFrame.BorderSizePixel = 1
@@ -174,288 +228,4 @@ MainFrame.Parent = ScreenGui
 Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 
 local TopBar = Instance.new("Frame")
-TopBar.Size = UDim2.new(1, 0, 0, 42)
-TopBar.BackgroundColor3 = Color3.fromRGB(26, 26, 36)
-TopBar.BorderSizePixel = 0
-TopBar.Parent = MainFrame
-Instance.new("UICorner", TopBar).CornerRadius = UDim.new(0, 10)
-
-local TitleLabel = Instance.new("TextLabel")
-TitleLabel.Size = UDim2.new(1, -50, 1, 0)
-TitleLabel.Position = UDim2.new(0, 12, 0, 0)
-TitleLabel.BackgroundTransparency = 1
-TitleLabel.Text = "ก็อปโมเดล | " .. GameTitle
-TitleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
-TitleLabel.TextTruncate = Enum.TextTruncate.AtEnd
-TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.TextSize = 13
-TitleLabel.Parent = TopBar
-
-local HideBtn = Instance.new("TextButton")
-HideBtn.Size = UDim2.new(0, 34, 0, 26)
-HideBtn.Position = UDim2.new(1, -42, 0.5, -13)
-HideBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 58)
-HideBtn.Text = "ซ่อน"
-HideBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-HideBtn.Font = Enum.Font.GothamBold
-HideBtn.TextSize = 12
-HideBtn.Parent = TopBar
-Instance.new("UICorner", HideBtn).CornerRadius = UDim.new(0, 6)
-
-local Body = Instance.new("Frame")
-Body.Size = UDim2.new(1, -24, 1, -54)
-Body.Position = UDim2.new(0, 12, 0, 48)
-Body.BackgroundTransparency = 1
-Body.Parent = MainFrame
-
-local function makeBtn(text, yPos, bgColor, txtColor)
-	local b = Instance.new("TextButton")
-	b.Size = UDim2.new(1, 0, 0, 38)
-	b.Position = UDim2.new(0, 0, 0, yPos)
-	b.BackgroundColor3 = bgColor
-	b.Text = text
-	b.TextColor3 = txtColor
-	b.Font = Enum.Font.GothamBold
-	b.TextSize = 12
-	b.Parent = Body
-	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
-	return b
-end
-
-local PickToggleBtn = makeBtn("โหมดคลิกเลือกทั้งโมเดล : เปิดอยู่", 0, Color3.fromRGB(32, 46, 38), Color3.fromRGB(110, 255, 140))
-local SaveModelBtn = makeBtn("เซฟโมเดลที่คลุมเป็นไฟล์ (.rbxm)", 44, Color3.fromRGB(34, 42, 62), Color3.fromRGB(145, 210, 255))
-local ClonePreviewBtn = makeBtn("สร้างก๊อปปี้จำลองข้างตัว (เช็กความครบ)", 88, Color3.fromRGB(38, 34, 54), Color3.fromRGB(220, 180, 255))
-local KeybindBtn = makeBtn("ปุ่มซ่อน UI : " .. HideKey.Name .. " (คลิกเพื่อตั้ง)", 132, Color3.fromRGB(28, 28, 36), Color3.fromRGB(255, 255, 255))
-
-local InfoBox = Instance.new("TextLabel")
-InfoBox.Size = UDim2.new(1, 0, 0, 108)
-InfoBox.Position = UDim2.new(0, 0, 0, 176)
-InfoBox.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
-InfoBox.TextColor3 = Color3.fromRGB(225, 225, 235)
-InfoBox.TextXAlignment = Enum.TextXAlignment.Left
-InfoBox.TextYAlignment = Enum.TextYAlignment.Top
-InfoBox.TextWrapped = true
-InfoBox.Font = Enum.Font.Code
-InfoBox.TextSize = 11
-InfoBox.Text = "ยังไม่ได้คลิกเลือกโมเดล\nคำแนะนำ: เปิดโหมดคลิก แล้วคลิกที่ชิ้นส่วนใดก็ได้ของโมเดล ระบบจะคลุมทั้งโมเดลให้อัตโนมัติ"
-InfoBox.Parent = Body
-Instance.new("UICorner", InfoBox).CornerRadius = UDim.new(0, 8)
-
-local function setUiVisible(vis)
-	MainFrame.Visible = vis
-	FloatingBtn.Visible = not vis
-end
-
-HideBtn.MouseButton1Click:Connect(function()
-	setUiVisible(false)
-end)
-
-FloatingBtn.MouseButton1Click:Connect(function()
-	setUiVisible(true)
-end)
-
-PickToggleBtn.MouseButton1Click:Connect(function()
-	PickModeEnabled = not PickModeEnabled
-	if PickModeEnabled then
-		PickToggleBtn.Text = "โหมดคลิกเลือกทั้งโมเดล : เปิดอยู่"
-		PickToggleBtn.TextColor3 = Color3.fromRGB(110, 255, 140)
-		PickToggleBtn.BackgroundColor3 = Color3.fromRGB(32, 46, 38)
-	else
-		PickToggleBtn.Text = "โหมดคลิกเลือกทั้งโมเดล : ปิดอยู่"
-		PickToggleBtn.TextColor3 = Color3.fromRGB(255, 110, 110)
-		PickToggleBtn.BackgroundColor3 = Color3.fromRGB(48, 30, 34)
-		HoverBox.Adornee = nil
-	end
-end)
-
-KeybindBtn.MouseButton1Click:Connect(function()
-	if WaitingForKey then
-		return
-	end
-	WaitingForKey = true
-	KeybindBtn.Text = "กดปุ่มคีย์ที่ต้องการ..."
-	KeybindBtn.TextColor3 = Color3.fromRGB(255, 220, 90)
-end)
-
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if WaitingForKey then
-		if input.UserInputType == Enum.UserInputType.Keyboard then
-			HideKey = input.KeyCode
-			WaitingForKey = false
-			KeybindBtn.Text = "ปุ่มซ่อน UI : " .. HideKey.Name .. " (คลิกเพื่อตั้ง)"
-			KeybindBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-		end
-		return
-	end
-
-	if not gameProcessed and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == HideKey then
-		setUiVisible(not MainFrame.Visible)
-	end
-end)
-
-local function raycastTargetModel()
-	local cam = workspace.CurrentCamera
-	if not cam then
-		return nil
-	end
-	local mousePos = UserInputService:GetMouseLocation()
-	local ray = cam:ViewportPointToRay(mousePos.X, mousePos.Y)
-
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	local ignoreList = {HoverBox, SelectBox}
-	if LocalPlayer.Character then
-		table.insert(ignoreList, LocalPlayer.Character)
-	end
-	local previewFolder = workspace:FindFirstChild("CopiedModelPreviews")
-	if previewFolder then
-		table.insert(ignoreList, previewFolder)
-	end
-	params.FilterDescendantsInstances = ignoreList
-
-	local result = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
-	if result and result.Instance then
-		return resolveWholeModel(result.Instance)
-	end
-	return nil
-end
-
-local function refreshSelectionInfo()
-	if not SelectedTarget or not SelectedTarget.Parent then
-		SelectedTarget = nil
-		SelectBox.Adornee = nil
-		InfoBox.Text = "ยังไม่ได้เลือกโมเดล หรือโมเดลถูกลบไปแล้ว"
-		return
-	end
-
-	SelectBox.Adornee = SelectedTarget
-	local info = inspectModelDetails(SelectedTarget)
-	InfoBox.Text = string.format(
-		"โมเดลที่คลุม: %s (%s)\nชิ้นส่วน Part/Mesh: %d ชิ้น | เมช/ยูเนี่ยน: %d\nเท็กซ์เจอร์/ดีคอล/เอฟเฟกต์: %d\nจุดเชื่อม/Attachment: %d | สคริปต์: %d",
-		SelectedTarget.Name,
-		SelectedTarget.ClassName,
-		info.parts,
-		info.meshes,
-		info.textures,
-		info.joints,
-		info.scripts
-	)
-end
-
-RunService.RenderStepped:Connect(function()
-	if not PickModeEnabled or not MainFrame.Visible then
-		HoverBox.Adornee = nil
-		return
-	end
-	local found = raycastTargetModel()
-	HoveredTarget = found
-	HoverBox.Adornee = (found and found ~= SelectedTarget) and found or nil
-end)
-
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if gameProcessed or not PickModeEnabled or not MainFrame.Visible then
-		return
-	end
-	if input.UserInputType == Enum.UserInputType.MouseButton1 then
-		local picked = raycastTargetModel()
-		if picked then
-			SelectedTarget = picked
-			forceArchivableTree(SelectedTarget)
-			refreshSelectionInfo()
-		end
-	end
-end)
-
-SaveModelBtn.MouseButton1Click:Connect(function()
-	if not SelectedTarget or not SelectedTarget.Parent then
-		InfoBox.Text = "กรุณาคลิกเลือกโมเดลก่อนกดเซฟครับ"
-		return
-	end
-
-	forceArchivableTree(SelectedTarget)
-
-	local savedOk = false
-	local cleanName = tostring(SelectedTarget.Name):gsub("[^%w%-%_]", "_")
-	local fileName = cleanName .. "_Detailed.rbxm"
-
-	if typeof(saveinstance) == "function" then
-		pcall(function()
-			saveinstance(SelectedTarget, {
-				FilePath = fileName,
-				Mode = "optimized"
-			})
-			savedOk = true
-		end)
-
-		if not savedOk then
-			pcall(function()
-				saveinstance(SelectedTarget, fileName)
-				savedOk = true
-			end)
-		end
-
-		if not savedOk then
-			pcall(function()
-				saveinstance(SelectedTarget)
-				savedOk = true
-			end)
-		end
-	end
-
-	if savedOk then
-		InfoBox.Text = "เซฟโมเดลสำเร็จ!\nชื่อไฟล์: " .. fileName .. "\nนำไปเปิดหรือลากเข้า Roblox Studio ได้เลย"
-	else
-		InfoBox.Text = "ตัวรันนี้ไม่รองรับ saveinstance(target) โดยตรง\nให้กดปุ่ม 'สร้างก๊อปปี้จำลองข้างตัว' แล้วเซฟจากใน Studio แทนครับ"
-	end
-end)
-
-ClonePreviewBtn.MouseButton1Click:Connect(function()
-	if not SelectedTarget or not SelectedTarget.Parent then
-		InfoBox.Text = "กรุณาคลิกเลือกโมเดลก่อนครับ"
-		return
-	end
-
-	forceArchivableTree(SelectedTarget)
-
-	local folder = workspace:FindFirstChild("CopiedModelPreviews")
-	if not folder then
-		folder = Instance.new("Folder")
-		folder.Name = "CopiedModelPreviews"
-		folder.Parent = workspace
-	end
-
-	local okClone, cloned = pcall(function()
-		return SelectedTarget:Clone()
-	end)
-
-	if not okClone or not cloned then
-		InfoBox.Text = "โมเดลนี้ถูกป้องกันการโคลนโดยตรง (ลองใช้ปุ่มเซฟ .rbxm แทน)"
-		return
-	end
-
-	cloned.Name = SelectedTarget.Name .. "_Copy"
-	cloned.Parent = folder
-
-	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-	local targetCFrame = hrp and (hrp.CFrame * CFrame.new(8, 0, -6)) or CFrame.new(0, 10, 0)
-
-	for _, d in ipairs(cloned:GetDescendants()) do
-		if d:IsA("BasePart") then
-			pcall(function()
-				d.Anchored = true
-				d.CanCollide = false
-			end)
-		end
-	end
-
-	if cloned:IsA("Model") then
-		pcall(function()
-			cloned:PivotTo(targetCFrame)
-		end)
-	elseif cloned:IsA("BasePart") then
-		cloned.CFrame = targetCFrame
-	end
-
-	InfoBox.Text = "สร้างก๊อปปี้จำลองข้างตัวแล้ว: " .. cloned.Name .. "\nตรวจสอบรายละเอียดชิ้นส่วนและเท็กซ์เจอร์ได้ทันที"
-end)
+TopBar.Size = UDim2.new(1, 0, 0,
